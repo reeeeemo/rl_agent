@@ -66,7 +66,7 @@ class StateNode(Node):
 
     def odometry_callback(self, msg: VehicleOdometry):
         """Timestep for getting and setting vehicle odometry"""
-        self.data["xyz"] = self.goal_xyz - np.asarray(msg.position, dtype=np.float32)
+        self.data["xyz"] = np.asarray(msg.position, dtype=np.float32)
         self.data["rot"] = self._convert_quat_to_rot_mat(msg.q)
         self.data["vel"] = np.asarray(msg.velocity, dtype=np.float32)
         self.data["ang_vel"] = np.asarray(msg.angular_velocity, dtype=np.float32)
