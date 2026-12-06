@@ -88,10 +88,12 @@ class ControllerNode(Node):
         self.nav_state = VehicleStatus.NAVIGATION_STATE_MAX
         self.arming_state = VehicleStatus.ARMING_STATE_DISARMED
         self.target_cell = np.zeros(2)
+        self.arm_length = 0.25
+        self.lander_length = 0.227
 
         ### load rl policy + vecnormalize weights ###
         share = Path(get_package_share_directory('rl_agent'))
-        weights = share / 'models' / 'desaturated_wawa.zip'
+        weights = share / 'models' / 'desat_DR_newground_wawa.zip'
         normalizer = share / 'models' / 'vec_normalize.pkl'
 
         # loading config file #
@@ -127,7 +129,11 @@ class ControllerNode(Node):
 
         def get_cur_elevation(z):
             # TODO: add ground / ceiling rangefinder height values
-            return np.array([-z, 30.0 - (-z)])
+
+            arm_drop = self.arm_length * np.sqrt(R[:, 2, 0]**2 + R[:, 2, 1]**2)
+            lander_drop = self.lander_length * np.maximum(R[:, 2, 2], 0.0)
+            lowest_clearance = (-z) - np.maximum(arm_drop, lander_drop)
+            return np.array([lowest_clearance, 30.0 - (-z)])
 
         self.data[ELEV] = get_cur_elevation(msg.position[2])
         self.data[ROT] = msg.rotation
