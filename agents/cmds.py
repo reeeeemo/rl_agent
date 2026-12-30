@@ -7,13 +7,16 @@ from interfaces.msg import DroneState
 from px4_msgs.msg import OffboardControlMode
 from px4_msgs.msg import VehicleRatesSetpoint
 from px4_msgs.msg import VehicleStatus
-from geometry_msgs.msg import PointStamped
+from sensor_msgs_py import point_cloud2
+from sensor_msgs.msg import PointCloud2
 
 from pathlib import Path
 import yaml
 from stable_baselines3.ppo import PPO
 import numpy as np
 import pickle
+
+from abc import abstractmethod
 
 from agents.utils.normalize import SelectiveVecNormalize
 
@@ -31,29 +34,29 @@ ANG_VEL = slice(16, 19)
 PREV_A = slice(19, 23)
 OBSTACLES = slice(23, 71)
 
+SECTOR_COUNT = 48
+MAX_RANGE = 12.0
+DRONE_RADIUS = 0.4
+
+WEIGHT_STR = "updated_thrust_wawa.zip"
+
 
 class ControllerNode(Node):
-    def __init__(self):
+    def __init__(self, weights: str = "", normalizer: str = ""):
         super().__init__("controller_node")
         self.get_logger().info("ControllerNode started")
 
         ### setup quality of service systems to control communications ###
         # https://deepwiki.com/ros2/rclpy/8-quality-of-service
-        qos_profile_pub = QoSProfile(
+        self.qos_profile_pub = QoSProfile(
             reliability=QoSReliabilityPolicy.BEST_EFFORT,  # speed
             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,  # last n pubs
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=1
         )
-        qos_profile_sub = QoSProfile(
+        self.qos_profile_sub = QoSProfile(
             reliability=QoSReliabilityPolicy.BEST_EFFORT,
             durability=QoSDurabilityPolicy.VOLATILE,
-            history=QoSHistoryPolicy.KEEP_LAST,
-            depth=1
-        )
-        target_qos = QoSProfile(
-            reliability=QoSReliabilityPolicy.RELIABLE,
-            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=1
         )
@@ -63,38 +66,32 @@ class ControllerNode(Node):
             VehicleStatus,
             'fmu/out/vehicle_status_v4',
             self.vehicle_status_callback,
-            qos_profile_sub
+            self.qos_profile_sub
         )
         self.state_sub = self.create_subscription(
             DroneState,
             'drone/state',
             self.drone_state_callback,
-            qos_profile_sub
+            self.qos_profile_sub
         )
-        self.target_cell_sub = self.create_subscription(
-            PointStamped,
-            'mapper/target_cell',
-            self.target_cell_callback,
-            target_qos
-        )
+
         # TODO: add a sub for groundfinder
-        # TODO: add a sub for lidar obstacles
-        self.pub_offboard_mode = self.create_publisher(OffboardControlMode, 'fmu/in/offboard_control_mode', qos_profile_pub)
-        self.pub_trajectory = self.create_publisher(VehicleRatesSetpoint, 'fmu/in/vehicle_rates_setpoint', qos_profile_pub)
+        self.pub_offboard_mode = self.create_publisher(OffboardControlMode, 'fmu/in/offboard_control_mode', self.qos_profile_pub)
+        self.pub_trajectory = self.create_publisher(VehicleRatesSetpoint, 'fmu/in/vehicle_rates_setpoint', self.qos_profile_pub)
 
         ### state envs ###
         self.dt = 0.02  # 50 Hz
         self.timer = self.create_timer(self.dt, self.step_callback)
         self.nav_state = VehicleStatus.NAVIGATION_STATE_MAX
         self.arming_state = VehicleStatus.ARMING_STATE_DISARMED
-        self.target_cell = np.zeros(2)
         self.arm_length = 0.25
         self.lander_length = 0.227
+        self._prev_action = np.zeros(4)
 
         ### load rl policy + vecnormalize weights ###
         share = Path(get_package_share_directory('rl_agent'))
-        weights = share / 'models' / 'desat_DR_newground_wawa.zip'
-        normalizer = share / 'models' / 'vec_normalize.pkl'
+        weights = share / 'models' / weights
+        normalizer = share / 'models' / normalizer
 
         # loading config file #
         kwargs_yaml = {}
@@ -121,25 +118,10 @@ class ControllerNode(Node):
 
         self.data = np.zeros(self.model.policy.observation_space.shape, dtype=np.float32)
 
+    @abstractmethod
     def drone_state_callback(self, msg):
         """Callback to give drone state."""
-        R = np.asarray(msg.rotation, dtype=np.float32).reshape(3, 3)
-        d = np.array([*(self.target_cell - np.asarray(msg.position[:2])), 0.0], dtype=np.float32)
-        self.data[XY] = (R.T @ d)[:2]
-
-        def get_cur_elevation(z):
-            # TODO: add ground / ceiling rangefinder height values
-
-            arm_drop = self.arm_length * np.sqrt(R[:, 2, 0]**2 + R[:, 2, 1]**2)
-            lander_drop = self.lander_length * np.maximum(R[:, 2, 2], 0.0)
-            lowest_clearance = (-z) - np.maximum(arm_drop, lander_drop)
-            return np.array([lowest_clearance, 30.0 - (-z)])
-
-        self.data[ELEV] = get_cur_elevation(msg.position[2])
-        self.data[ROT] = msg.rotation
-        self.data[LIN_VEL] = R.T @ np.asarray(msg.linear_velocity, dtype=np.float32)
-        self.data[ANG_VEL] = msg.angular_velocity
-        self.data[OBSTACLES] = 0.0
+        raise NotImplementedError("drone_state_callback not implemented")        
 
     def vehicle_status_callback(self, msg):
         """Callback to give vehicle status."""
@@ -148,11 +130,8 @@ class ControllerNode(Node):
         self.nav_state = msg.nav_state
         self.arming_state = msg.arming_state
 
-    def target_cell_callback(self, msg):
-        """Callback to get target cell."""
-        self.target_cell = np.array([msg.point.x, msg.point.y])
-
     def _send_heartbeat(self, timestamp: int):
+        """Callback to give heartbeat to continue offboard movement"""
         offboard_msg = OffboardControlMode()
         offboard_msg.timestamp = timestamp
         offboard_msg.body_rate = True
@@ -178,13 +157,12 @@ class ControllerNode(Node):
             traj_msg.yaw = float(action[3])
             
             _u = float((action[0] + 1) / 2)
-            u_px4 = np.sqrt(np.clip(_u * 40.0 / 34.2, 0.0, 1.0))
+            u_px4 = np.clip(_u, 0.0, 1.0)
             traj_msg.thrust_body = [0.0, 0.0, -u_px4]
 
             self.pub_trajectory.publish(traj_msg)
-            self.data[PREV_A] = action
+            self._prev_action = action
 
-        
 def main(args=None):
     rclpy.init(args=args)
     node = ControllerNode()

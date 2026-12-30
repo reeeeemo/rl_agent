@@ -28,7 +28,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'controller = agents.cmds:main',
+            'controller = agents.cmds_survey:main',  # change this to cmds_hover or cmds_survey
             'states = agents.states:main'
         ],
     },

@@ -23,7 +23,7 @@ class StateNode(Node):
             reliability=QoSReliabilityPolicy.BEST_EFFORT,
             durability=QoSDurabilityPolicy.VOLATILE,
             history=QoSHistoryPolicy.KEEP_LAST,
-            depth=0
+            depth=1
         )
 
         ### publishers / subscribers ###
@@ -40,19 +40,15 @@ class StateNode(Node):
             qos_profile_sub
         )
 
-
         ### state envs ###
         self.dt = 0.02  # 50Hz
         self.timer = self.create_timer(self.dt, self.state_callback)
-        # TODO: future works will contain publishing real waypoints. for now
-        # just a goal xyz
         self.data = {
             "xyz": np.zeros(3, dtype=np.float32),
             "rot": np.eye(3, dtype=np.float32),
             "vel": np.zeros(3, dtype=np.float32),
             "ang_vel": np.zeros(3, dtype=np.float32)
         }
-        self.goal_xyz = np.array([0, 0, -5], dtype=np.float32)
 
     def state_callback(self):
         """Timestep for State to publish Drone state data."""
